@@ -1,9 +1,16 @@
+# Python
 __pycache__/
 *.pyc
 .pytest_cache/
 .coverage
+htmlcov/
 venv/
 .venv/
+
+# Build artefacts
+.build/
 *.zip
-build/
-packaged.yaml
+
+# Secrets — never commit
+*.env
+.env*

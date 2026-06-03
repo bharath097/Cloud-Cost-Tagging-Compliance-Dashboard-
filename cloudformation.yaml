@@ -1,0 +1,374 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Cloud Cost & Tagging Compliance Dashboard
+  Deploys the Lambda scanner, EventBridge daily schedule, S3 report bucket,
+  and all IAM roles. Deploy with:
+    aws cloudformation deploy \
+      --template-file cloudformation.yaml \
+      --stack-name cost-tagging-dashboard \
+      --capabilities CAPABILITY_IAM \
+      --parameter-overrides RequiredTags="Owner,CostCenter,Environment,Project"
+
+Parameters:
+
+  ProjectName:
+    Type: String
+    Default: cost-tagging-dashboard
+    Description: Short name used to prefix all resources.
+
+  Environment:
+    Type: String
+    Default: prod
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment.
+
+  RequiredTags:
+    Type: String
+    Default: "Owner,CostCenter,Environment,Project"
+    Description: Comma-separated list of tag keys every resource must have.
+
+  ScanSchedule:
+    Type: String
+    Default: "cron(0 6 * * ? *)"
+    Description: >
+      EventBridge schedule expression for the scanner.
+      Default runs daily at 06:00 UTC.
+
+  AutoRemediate:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Set to "true" to enable auto-remediation (applies DefaultTags to
+      non-compliant resources). Requires write IAM permissions — see the
+      ScannerWritePolicy resource below.
+
+  DefaultTags:
+    Type: String
+    Default: '{"Owner":"unset","CostCenter":"unset","Environment":"unset","Project":"unset"}'
+    Description: >
+      JSON object of tag key → default value used during auto-remediation.
+      Only applied to resources that are missing those keys.
+
+  LambdaMemoryMB:
+    Type: Number
+    Default: 256
+    MinValue: 128
+    MaxValue: 3008
+
+  LambdaTimeoutSec:
+    Type: Number
+    Default: 300
+    MinValue: 30
+    MaxValue: 900
+
+  AlarmEmail:
+    Type: String
+    Default: ""
+    Description: Email address for CloudWatch alarm notifications. Leave empty to skip.
+
+Conditions:
+  CreateAlarmTopic: !Not [!Equals [!Ref AlarmEmail, ""]]
+  EnableWritePerms: !Equals [!Ref AutoRemediate, "true"]
+
+Resources:
+
+  # ── S3 Report Bucket ────────────────────────────────────────────────
+  ReportBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-reports-${AWS::AccountId}"
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: aws:kms
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls:       true
+        BlockPublicPolicy:     true
+        IgnorePublicAcls:      true
+        RestrictPublicBuckets: true
+      LifecycleConfiguration:
+        Rules:
+          - Id: ArchiveOldReports
+            Status: Enabled
+            Prefix: reports/
+            Transitions:
+              - TransitionInDays: 90
+                StorageClass: STANDARD_IA
+              - TransitionInDays: 365
+                StorageClass: GLACIER
+            ExpirationInDays: 1095   # 3 years
+      Tags:
+        - Key: Project     Value: !Ref ProjectName
+        - Key: Environment Value: !Ref Environment
+        - Key: ManagedBy   Value: cloudformation
+
+  ReportBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ReportBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyNonSSL
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt ReportBucket.Arn
+              - !Sub "${ReportBucket.Arn}/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": "false"
+
+  # ── Lambda Execution Role (read-only by default) ────────────────────
+  ScannerRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-${Environment}-scanner-role"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: ReadResources
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # EC2 read
+              - Sid: EC2Read
+                Effect: Allow
+                Action:
+                  - ec2:DescribeInstances
+                  - ec2:DescribeTags
+                Resource: "*"
+              # S3 read
+              - Sid: S3Read
+                Effect: Allow
+                Action:
+                  - s3:ListAllMyBuckets
+                  - s3:GetBucketTagging
+                  - s3:GetBucketLocation
+                Resource: "*"
+              # RDS read
+              - Sid: RDSRead
+                Effect: Allow
+                Action:
+                  - rds:DescribeDBInstances
+                  - rds:DescribeDBClusters
+                  - rds:ListTagsForResource
+                Resource: "*"
+              # Write report to S3
+              - Sid: WriteReport
+                Effect: Allow
+                Action:
+                  - s3:PutObject
+                  - s3:GetObject
+                Resource: !Sub "${ReportBucket.Arn}/reports/*"
+
+        # Write permissions — only added when AutoRemediate=true
+        - !If
+          - EnableWritePerms
+          - PolicyName: WriteTagsForRemediation
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Sid: EC2WriteTags
+                  Effect: Allow
+                  Action: ec2:CreateTags
+                  Resource: "*"
+                  Condition:
+                    StringEquals:
+                      "ec2:ResourceTag/aws:cloudformation:stack-name": !Ref AWS::StackName
+                - Sid: S3WriteTags
+                  Effect: Allow
+                  Action:
+                    - s3:GetBucketTagging
+                    - s3:PutBucketTagging
+                  Resource: "*"
+                - Sid: RDSWriteTags
+                  Effect: Allow
+                  Action: rds:AddTagsToResource
+                  Resource: "*"
+          - !Ref AWS::NoValue
+
+      Tags:
+        - Key: Project     Value: !Ref ProjectName
+        - Key: Environment Value: !Ref Environment
+
+  # ── Lambda Function ─────────────────────────────────────────────────
+  ScannerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub "${ProjectName}-${Environment}-scanner"
+      Description: "Daily tag compliance scanner for EC2, S3, and RDS"
+      Runtime: python3.12
+      Handler: scanner.handler
+      Role: !GetAtt ScannerRole.Arn
+      MemorySize: !Ref LambdaMemoryMB
+      Timeout:    !Ref LambdaTimeoutSec
+      Code:
+        # After packaging: aws lambda update-function-code --zip-file fileb://lambda.zip
+        # See README for the full deploy workflow.
+        ZipFile: |
+          def handler(event, context):
+              return {"statusCode": 200, "body": "placeholder — deploy lambda.zip"}
+      Environment:
+        Variables:
+          REPORT_BUCKET:  !Ref ReportBucket
+          REQUIRED_TAGS:  !Ref RequiredTags
+          AUTO_REMEDIATE: !Ref AutoRemediate
+          DEFAULT_TAGS:   !Ref DefaultTags
+      Tags:
+        - Key: Project     Value: !Ref ProjectName
+        - Key: Environment Value: !Ref Environment
+        - Key: ManagedBy   Value: cloudformation
+
+  ScannerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ScannerFunction}"
+      RetentionInDays: 30
+
+  # ── EventBridge Scheduled Rule ──────────────────────────────────────
+  ScanScheduleRule:
+    Type: AWS::Events::Rule
+    Properties:
+      Name: !Sub "${ProjectName}-${Environment}-daily-scan"
+      Description: "Triggers the tag compliance scanner on a daily schedule"
+      ScheduleExpression: !Ref ScanSchedule
+      State: ENABLED
+      Targets:
+        - Id: ScannerLambdaTarget
+          Arn: !GetAtt ScannerFunction.Arn
+
+  ScanSchedulePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !GetAtt ScannerFunction.Arn
+      Action: lambda:InvokeFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt ScanScheduleRule.Arn
+
+  # ── CloudWatch Alarms ───────────────────────────────────────────────
+  AlarmTopic:
+    Type: AWS::SNS::Topic
+    Condition: CreateAlarmTopic
+    Properties:
+      TopicName: !Sub "${ProjectName}-${Environment}-alarms"
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref AlarmEmail
+
+  ScannerErrorAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${Environment}-scanner-errors"
+      AlarmDescription: "Scanner Lambda has errors"
+      MetricName: Errors
+      Namespace:  AWS/Lambda
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ScannerFunction
+      Statistic:          Sum
+      Period:             3600
+      EvaluationPeriods:  1
+      Threshold:          1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData:   notBreaching
+      AlarmActions:
+        - !If [CreateAlarmTopic, !Ref AlarmTopic, !Ref "AWS::NoValue"]
+
+  ScannerDurationAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub "${ProjectName}-${Environment}-scanner-duration"
+      AlarmDescription: "Scanner Lambda is running close to timeout"
+      MetricName: Duration
+      Namespace:  AWS/Lambda
+      Dimensions:
+        - Name: FunctionName
+          Value: !Ref ScannerFunction
+      ExtendedStatistic:  p99
+      Period:             86400
+      EvaluationPeriods:  1
+      Threshold: !Sub "${LambdaTimeoutSec}000"   # timeout in ms
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData:   notBreaching
+      AlarmActions:
+        - !If [CreateAlarmTopic, !Ref AlarmTopic, !Ref "AWS::NoValue"]
+
+  # ── CloudWatch Dashboard ────────────────────────────────────────────
+  ComplianceDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: !Sub "${ProjectName}-${Environment}"
+      DashboardBody: !Sub |
+        {
+          "widgets": [
+            {
+              "type": "metric", "x": 0, "y": 0, "width": 8, "height": 6,
+              "properties": {
+                "title": "Scanner Invocations",
+                "metrics": [["AWS/Lambda", "Invocations", "FunctionName", "${ScannerFunction}"]],
+                "period": 86400, "stat": "Sum"
+              }
+            },
+            {
+              "type": "metric", "x": 8, "y": 0, "width": 8, "height": 6,
+              "properties": {
+                "title": "Scanner Errors",
+                "metrics": [["AWS/Lambda", "Errors", "FunctionName", "${ScannerFunction}"]],
+                "period": 86400, "stat": "Sum"
+              }
+            },
+            {
+              "type": "metric", "x": 16, "y": 0, "width": 8, "height": 6,
+              "properties": {
+                "title": "Scanner Duration (ms)",
+                "metrics": [["AWS/Lambda", "Duration", "FunctionName", "${ScannerFunction}"]],
+                "period": 86400, "stat": "p99"
+              }
+            },
+            {
+              "type": "log", "x": 0, "y": 6, "width": 24, "height": 8,
+              "properties": {
+                "title": "Scanner Logs (last 24h)",
+                "query": "SOURCE '/aws/lambda/${ScannerFunction}' | fields @timestamp, @message | sort @timestamp desc | limit 50",
+                "region": "${AWS::Region}",
+                "view": "table"
+              }
+            }
+          ]
+        }
+
+Outputs:
+
+  ReportBucketName:
+    Description: S3 bucket where compliance reports are written.
+    Value: !Ref ReportBucket
+    Export:
+      Name: !Sub "${ProjectName}-${Environment}-report-bucket"
+
+  ScannerFunctionName:
+    Description: Name of the scanner Lambda function.
+    Value: !Ref ScannerFunction
+
+  ScannerFunctionArn:
+    Description: ARN of the scanner Lambda function.
+    Value: !GetAtt ScannerFunction.Arn
+
+  DashboardURL:
+    Description: Link to the CloudWatch dashboard.
+    Value: !Sub "https://${AWS::Region}.console.aws.amazon.com/cloudwatch/home?region=${AWS::Region}#dashboards:name=${ProjectName}-${Environment}"
+
+  ScheduleRule:
+    Description: EventBridge rule that triggers the scanner.
+    Value: !Ref ScanScheduleRule

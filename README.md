@@ -1,136 +1,297 @@
-# AWS Tagging Compliance Dashboard
+# Cloud Cost & Tagging Compliance Dashboard
 
-An automated governance tool that scans an AWS account daily for untagged or
-non-compliant resources, reports an overall compliance percentage against a
-defined tagging policy, and surfaces trends in a QuickSight dashboard.
-
-> Built as a personal project, inspired by real audit-prep and tag-governance
-> work in a regulated financial environment, to practice Boto3 automation,
-> event-driven Lambda, and safe, reversible remediation.
+An automated governance tool that scans AWS accounts daily for untagged or non-compliant resources, writes structured JSON reports to S3, and surfaces trends through a CloudWatch dashboard. Includes safe, reversible auto-remediation and deploys as a single CloudFormation stack.
 
 ---
-
-## What it does
-
-1. **Inventories** EC2 instances, S3 buckets, and RDS instances.
-2. **Evaluates** each resource against a required-tag policy
-   (`Environment`, `Owner`, `CostCenter` by default).
-3. **Reports** results to S3 as JSON (full detail) and CSV (one row per
-   resource), partitioned by date.
-4. **Visualizes** compliance trends over time in Amazon QuickSight.
-5. **Optionally remediates** by applying a reversible `compliance-status =
-   untagged-review` tag to flagged EC2 instances for human follow-up.
 
 ## Architecture
 
 ```
-   ┌──────────────┐   schedule (rate(1 day))
-   │ EventBridge  │ ─────────────────────────┐
-   └──────────────┘                          ▼
-                                   ┌────────────────────┐
-                                   │   Lambda (Python)  │
-                                   │   scanner.py       │
-                                   │   handler.py       │
-                                   └────────────────────┘
-              read-only describe/list │        │ put report
-            ┌──────────────┬──────────┘        ▼
-            ▼              ▼            ┌────────────────┐
-       ┌────────┐    ┌────────┐        │   S3 (reports) │
-       │  EC2   │    │  RDS   │        │  json/ + csv/  │
-       └────────┘    └────────┘        │  encrypted     │
-       ┌────────┐                      └────────────────┘
-       │   S3   │                              │
-       └────────┘                              ▼
-                                       ┌────────────────┐
-                                       │   QuickSight   │
-                                       │  (dashboard)   │
-                                       └────────────────┘
+EventBridge (cron)
+      │  fires daily at 06:00 UTC
+      ▼
+┌─────────────────────────────────────────────────────┐
+│              scanner Lambda (Python 3.12)            │
+│                                                      │
+│  scan_ec2.py ──────────────┐                         │
+│  scan_s3.py  ──────────────┼──▶ build_report()       │
+│  scan_rds.py ──────────────┘       │                 │
+│                                    ▼                 │
+│  remediate.py  ◀── AUTO_REMEDIATE=true (optional)    │
+└────────────────────────────────────────────────────┬─┘
+                                                     │
+                                    ┌────────────────▼──────────────┐
+                                    │   S3 Report Bucket             │
+                                    │   reports/YYYY/MM/DD/          │
+                                    │   reports/latest.json          │
+                                    └───────────────────────────────┘
+                                                     │
+                              ┌──────────────────────▼──────────────┐
+                              │  CloudWatch Dashboard + Alarms       │
+                              │  (invocations, errors, duration,     │
+                              │   log insights panel)                │
+                              └─────────────────────────────────────┘
 ```
 
-## Key design decisions
+**Read-only by default.** The Lambda role only has `Describe*`, `List*`, and `s3:PutObject` on the report bucket. Write tag permissions are only granted when `AutoRemediate=true`.
 
-- **Read-only by default** — the IAM role grants only `Describe*` / `List*` /
-  `Get*BucketTagging` for the audit, plus scoped `s3:PutObject` to the one
-  report bucket. The single write permission (`ec2:CreateTags`) is used only
-  when auto-remediation is explicitly enabled.
-- **Safe, reversible remediation** — instead of guessing real tag values, the
-  tool only flags resources with a clearly named review tag, so nothing is
-  silently "fixed" incorrectly. Easy to audit and undo.
-- **Partitioned reports** — writing CSV under `year=/month=/day=` prefixes
-  lets QuickSight (or Athena) read the history efficiently and chart trends.
-- **Resilient scanning** — a failure in one service is logged and skipped so
-  the rest of the scan still completes.
-- **Policy as code** — the required-tag list lives in `scanner.py`, version
-  controlled alongside the enforcement logic.
+---
 
-## Project layout
+## Key Design Decisions
 
-```
-aws-tagging-compliance/
-├── src/
-│   ├── scanner.py          # core inventory + evaluation logic
-│   └── handler.py          # Lambda entry point: scan -> report -> remediate
-├── cloudformation/
-│   └── template.yaml       # S3, IAM, Lambda, EventBridge schedule
-├── tests/
-│   └── test_scanner.py     # pytest + moto, fully offline
-├── docs/
-│   └── sample-report.json  # example output
-├── deploy.sh               # package + deploy with one command
-└── requirements*.txt
-```
+**Least-privilege IAM** — read-only by default. Write tag permissions (`ec2:CreateTags`, `s3:PutBucketTagging`, `rds:AddTagsToResource`) are only attached to the Lambda role when `AutoRemediate=true` is passed at deploy time.
 
-## Getting started
+**Safe, reversible remediation** — the remediation module only *adds* missing tags using configurable default values. It never overwrites existing tag values. Every change is recorded in the remediation log inside the report.
 
-### Run the scan locally (read-only)
+**Structured reports** — every scan writes a gzip-compressed JSON report to a dated S3 key (`reports/YYYY/MM/DD/compliance-<timestamp>.json`) and updates `reports/latest.json` for easy downstream consumption.
 
-```bash
-pip install -r requirements.txt
-# Uses your default AWS credentials; only makes read calls.
-python src/scanner.py
-```
+**One-command deployment** — the full stack (Lambda, IAM roles, S3 bucket, EventBridge rule, CloudWatch dashboard and alarms) is packaged as a single CloudFormation template.
 
-### Run tests (no AWS needed)
+---
+
+## Flat File Layout
+
+All files in one folder — upload the whole folder to GitHub as-is.
+
+| File | Purpose |
+|---|---|
+| `scanner.py` | Lambda entry point — orchestrates scan, report, remediation |
+| `common.py` | Shared helpers: `evaluate_tags()`, `build_report()`, `put_report_to_s3()` |
+| `scan_ec2.py` | EC2 instance tag scanner |
+| `scan_s3.py` | S3 bucket tag scanner |
+| `scan_rds.py` | RDS instance and cluster tag scanner |
+| `remediate.py` | Safe auto-remediation — adds missing tags, never overwrites |
+| `cloudformation.yaml` | Full IaC stack — Lambda, IAM, S3, EventBridge, CloudWatch |
+| `deploy.sh` | Helper script: packages zip + deploys/updates the stack |
+| `cicd.yml` | GitHub Actions: lint → test → CFN validate → deploy |
+| `test_common.py` | Tests for shared helpers (evaluate_tags, build_report, S3 write) |
+| `test_scanners.py` | Tests for EC2, S3, RDS scanners |
+| `test_remediate.py` | Tests for auto-remediation (apply, preserve, edge cases) |
+| `test_scanner.py` | Integration tests for the Lambda handler |
+| `requirements.txt` | Runtime dependency (`boto3`) |
+| `requirements-dev.txt` | Dev/test (`pytest`, `moto`, `flake8`) |
+
+> **Note on the GitHub Actions workflow:** `cicd.yml` is in the root for easy viewing. Move it to `.github/workflows/cicd.yml` before pushing to GitHub.
+
+---
+
+## Prerequisites
+
+- AWS account and credentials (`aws configure` or environment variables)
+- Python 3.12
+- AWS CLI v2
+
+---
+
+## Step 1 — Install dev dependencies and run tests
 
 ```bash
 pip install -r requirements-dev.txt
-pytest -v
+
+# All tests — no AWS credentials needed (moto mocks everything)
+pytest test_common.py test_scanners.py test_remediate.py test_scanner.py -v
+
+# With coverage
+pytest test_common.py test_scanners.py test_remediate.py test_scanner.py \
+  --cov=. --cov-report=term-missing
 ```
 
-### Deploy to AWS
+---
+
+## Step 2 — Deploy (one command)
 
 ```bash
-./deploy.sh my-compliance-reports-bucket          # read-only mode
-./deploy.sh my-compliance-reports-bucket true     # with auto-remediation
+chmod +x deploy.sh
+
+# Deploy to dev with default settings
+./deploy.sh
+
+# Deploy to prod with email alerts
+./deploy.sh --env prod --email you@example.com
+
+# Deploy with auto-remediation enabled
+./deploy.sh --env dev --remediate
 ```
 
-### Connect QuickSight
+The script:
+1. Zips the six Python source files into `.build/lambda.zip`
+2. Deploys (or updates) the CloudFormation stack
+3. Updates the Lambda function code
+4. Prints the stack outputs
 
-Point a new QuickSight dataset at `s3://<bucket>/reports/csv/` (a manifest
-file is included in `docs/`), then build visuals on `compliant`,
-`service`, and `generated_at` to track compliance percentage over time.
+After deploy you'll see:
 
-## Example output
+```
+--------------------------------------------------------------
+|                       DescribeStacks                       |
++-------------------------+----------------------------------+
+| ReportBucketName        | cost-tagging-dashboard-reports-123456789012 |
+| ScannerFunctionName     | cost-tagging-dashboard-dev-scanner          |
+| DashboardURL            | https://us-east-1.console.aws.amazon.com/...|
++-------------------------+----------------------------------+
+```
+
+---
+
+## Step 3 — Trigger a manual scan
+
+```bash
+FUNCTION=$(aws cloudformation describe-stacks \
+  --stack-name cost-tagging-dashboard-dev \
+  --query "Stacks[0].Outputs[?OutputKey=='ScannerFunctionName'].OutputValue" \
+  --output text)
+
+aws lambda invoke \
+  --function-name "$FUNCTION" \
+  --log-type Tail \
+  response.json \
+  --query "LogResult" --output text | base64 -d
+
+cat response.json
+```
+
+---
+
+## Step 4 — Read the latest compliance report
+
+```bash
+BUCKET=$(aws cloudformation describe-stacks \
+  --stack-name cost-tagging-dashboard-dev \
+  --query "Stacks[0].Outputs[?OutputKey=='ReportBucketName'].OutputValue" \
+  --output text)
+
+aws s3 cp "s3://$BUCKET/reports/latest.json" - | gunzip | python3 -m json.tool | head -60
+```
+
+Sample report structure:
 
 ```json
 {
-  "generated_at": "2026-05-22T09:00:04.118Z",
-  "required_tags": ["Environment", "Owner", "CostCenter"],
-  "total_resources": 14,
-  "compliant_resources": 11,
-  "compliance_pct": 78.6,
+  "schema_version": "1.0",
+  "generated_at":   "2024-03-15T06:00:00Z",
+  "region":         "us-east-1",
+  "required_tags":  ["Owner", "CostCenter", "Environment", "Project"],
+  "summary": {
+    "total_resources":         42,
+    "compliant_resources":     35,
+    "non_compliant_resources":  7,
+    "compliance_percentage":   83.3,
+    "by_service": {
+      "EC2": { "total": 20, "compliant": 18, "non_compliant": 2, "compliance_percentage": 90.0 },
+      "S3":  { "total": 15, "compliant": 13, "non_compliant": 2, "compliance_percentage": 86.7 },
+      "RDS": { "total":  7, "compliant":  4, "non_compliant": 3, "compliance_percentage": 57.1 }
+    }
+  },
   "resources": [
     {
-      "service": "ec2",
-      "resource_id": "i-0abc123def4567890",
-      "compliant": false,
-      "missing_tags": ["CostCenter"]
+      "service":       "EC2",
+      "resource_type": "instance",
+      "resource_id":   "i-0abc123def456",
+      "resource_name": "web-server-01",
+      "region":        "us-east-1",
+      "arn":           "arn:aws:ec2:us-east-1:123456789012:instance/i-0abc123def456",
+      "compliant":     false,
+      "missing_tags":  ["CostCenter", "Project"],
+      "present_tags":  ["Owner", "Environment"],
+      "existing_tags": { "Owner": "alice", "Environment": "prod", "Name": "web-server-01" },
+      "instance_type": "t3.medium",
+      "state":         "running"
     }
-  ]
+  ],
+  "remediation_log": []
 }
 ```
 
-See [`docs/sample-report.json`](docs/sample-report.json) for the full example.
+---
+
+## Configuration Parameters
+
+All parameters are set at deploy time via CloudFormation (or `deploy.sh`).
+
+| Parameter | Default | Description |
+|---|---|---|
+| `RequiredTags` | `Owner,CostCenter,Environment,Project` | Comma-separated list of tag keys every resource must have |
+| `ScanSchedule` | `cron(0 6 * * ? *)` | EventBridge cron expression — daily at 06:00 UTC |
+| `AutoRemediate` | `false` | Set `true` to apply `DefaultTags` to missing keys (adds write IAM) |
+| `DefaultTags` | `{"Owner":"unset",...}` | JSON fallback tag values used during remediation |
+| `AlarmEmail` | _(empty)_ | Email for CloudWatch alarm notifications |
+| `LambdaMemoryMB` | `256` | Lambda memory allocation |
+| `LambdaTimeoutSec` | `300` | Lambda timeout (5 minutes) |
+
+---
+
+## Auto-Remediation
+
+When `AutoRemediate=true`, the Lambda will apply `DefaultTags` to any resource that is missing required tags.
+
+**What it does:**
+- Reads missing tag keys for each non-compliant resource
+- Applies only the *missing* keys from `DefaultTags` — existing tag values are never overwritten
+- Records every change in the `remediation_log` section of the report
+
+**What it never does:**
+- Overwrite an existing tag value
+- Delete any existing tags
+- Touch compliant resources
+
+To enable on an existing stack:
+
+```bash
+./deploy.sh --env dev --remediate
+```
+
+To disable (revert to read-only):
+
+```bash
+./deploy.sh --env dev   # AutoRemediate defaults to false
+```
+
+---
+
+## CI/CD Pipeline (GitHub Actions)
+
+Move `cicd.yml` to `.github/workflows/cicd.yml`, then add these repository secrets:
+
+| Secret | Description |
+|---|---|
+| `AWS_DEPLOY_ROLE_ARN` | IAM role ARN assumed via OIDC — needs CloudFormation, Lambda, IAM, S3 permissions |
+
+Pipeline stages:
+
+```
+push / PR
+    │
+    ├── Lint & Test          flake8 + pytest with moto (no AWS needed)
+    ├── CFN Validate         aws cloudformation validate-template
+    └── Deploy               package zip → deploy stack → update Lambda code
+```
+
+---
+
+## Tear Down
+
+```bash
+./deploy.sh --destroy --env dev
+```
+
+> Note: the S3 report bucket has versioning enabled. CloudFormation will fail to delete it if it contains objects. Empty the bucket first:
+> ```bash
+> aws s3 rm s3://BUCKET_NAME --recursive
+> ```
+
+---
+
+## Extending to More Services
+
+To add a new service (e.g., Lambda functions, ECS clusters):
+
+1. Create a new scanner file following the same pattern as `scan_ec2.py` — a single `scan_<service>(session, required_tags)` function that returns a list of resource dicts.
+2. Import and call it in `scanner.py` alongside the existing scanners.
+3. Add the corresponding `Describe*` / `List*` IAM permissions to the `ReadResources` policy in `cloudformation.yaml`.
+4. If remediation is needed, add a `_tag_<service>()` function in `remediate.py` and handle it in `remediate_resources()`.
+5. Add tests following the patterns in `test_scanners.py`.
+
+---
 
 ## License
 

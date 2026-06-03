@@ -1,0 +1,145 @@
+name: CI / CD
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: "Target environment"
+        required: true
+        default: dev
+        type: choice
+        options: [dev, staging, prod]
+      auto_remediate:
+        description: "Enable auto-remediation"
+        required: false
+        default: "false"
+        type: choice
+        options: ["true", "false"]
+
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  PYTHON_VERSION: "3.12"
+  AWS_REGION:     "us-east-1"
+
+permissions:
+  id-token: write
+  contents: read
+  pull-requests: write
+
+jobs:
+  # ── Lint & Tests ──────────────────────────────────────────────────
+  test:
+    name: Lint & Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Lint
+        run: |
+          flake8 scanner.py common.py scan_ec2.py scan_s3.py scan_rds.py remediate.py \
+            --max-line-length=120
+
+      - name: Run tests with coverage
+        run: |
+          pytest test_common.py test_scanners.py test_remediate.py test_scanner.py \
+            -v --cov=. --cov-report=term-missing --cov-fail-under=80
+
+      - name: Upload coverage
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: .coverage
+          retention-days: 7
+
+  # ── CloudFormation Validate ───────────────────────────────────────
+  cfn_validate:
+    name: CloudFormation Validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Validate CloudFormation template
+        run: |
+          aws cloudformation validate-template \
+            --template-body file://cloudformation.yaml
+
+  # ── Deploy ────────────────────────────────────────────────────────
+  deploy:
+    name: Deploy (${{ github.event.inputs.environment || 'dev' }})
+    runs-on: ubuntu-latest
+    needs: [test, cfn_validate]
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    environment:
+      name: ${{ github.event.inputs.environment || 'dev' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Configure AWS credentials (OIDC)
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_DEPLOY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Package Lambda
+        run: |
+          mkdir -p .build
+          zip -j .build/lambda.zip \
+            scanner.py common.py scan_ec2.py scan_s3.py scan_rds.py remediate.py
+
+      - name: Deploy CloudFormation stack
+        run: |
+          aws cloudformation deploy \
+            --template-file cloudformation.yaml \
+            --stack-name "cost-tagging-dashboard-${{ github.event.inputs.environment || 'dev' }}" \
+            --region ${{ env.AWS_REGION }} \
+            --capabilities CAPABILITY_IAM CAPABILITY_NAMED_IAM \
+            --parameter-overrides \
+              Environment="${{ github.event.inputs.environment || 'dev' }}" \
+              AutoRemediate="${{ github.event.inputs.auto_remediate || 'false' }}"
+
+      - name: Update Lambda code
+        run: |
+          FUNCTION_NAME=$(aws cloudformation describe-stacks \
+            --stack-name "cost-tagging-dashboard-${{ github.event.inputs.environment || 'dev' }}" \
+            --query "Stacks[0].Outputs[?OutputKey=='ScannerFunctionName'].OutputValue" \
+            --output text)
+
+          aws lambda update-function-code \
+            --function-name "$FUNCTION_NAME" \
+            --zip-file fileb://.build/lambda.zip
+
+          aws lambda wait function-updated --function-name "$FUNCTION_NAME"
+
+      - name: Print stack outputs
+        run: |
+          aws cloudformation describe-stacks \
+            --stack-name "cost-tagging-dashboard-${{ github.event.inputs.environment || 'dev' }}" \
+            --query "Stacks[0].Outputs" \
+            --output table
